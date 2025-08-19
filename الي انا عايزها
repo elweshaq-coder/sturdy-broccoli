@@ -1,0 +1,571 @@
+شرح كامل ومفصّل للبوت + رابط الـAPI المحلي وطريقة الاستعلام والمزامنة وطريقة التسليم وأوامر الادمن والليدر والإحصائيات وكل حاجة لازم تكلّمه فيها المبرمج
+
+هنا وثيقة شاملة جاهزة للتسليم للمبرمج — تشرح كل جزء من النظام (الـAPI محلي + البوت) بطريقة عملية وديناميكية بدون ثوابت مضمّنة، مع أمثلة طلبات، صيغ JSON، خوارزميات المزامنة والتعامل مع حالات In Progress المكرّرة، Success، BadNum، إدارة المحاولات والفواصل الزمنية، وحركة الأموال/الرصيد.
+
+
+---
+
+1 — معلومات أساسية وفرضية التشغيل
+
+رابط الـAPI المحلي (مُعتمد في الوثيقة والأمثلة):
+
+http://127.0.0.1:5000
+
+الـAPI محلي (Flask أو أي فريمورك) يقدّم نقاط نهاية (endpoints) التي يستهلكها البوت.
+
+البوت يُبنى باستخدام Telethon (أو يمكنك استخدام aiogram إن كنت تستخدم بوت تليجرام الرسمي؛ لكن هنا ناقشنا Telethon).
+
+كل القيم ديناميكية: الأسماء، الأكواد، الأسعار، الرصيد، إلخ تُخزّن في DB (JSON/SQLite/Postgres) أو Google Sheets حسب اختيارك.
+
+
+
+---
+
+2 — وصف نقاط نهاية الـAPI (Endpoints) وكيف تستعلمها
+
+2.1 POST /register_number
+
+وصف: يعلن الـAPI بدء معالجة رقم جديد — يعيد رسالة In Progress.
+
+جسم الطلب (JSON):
+
+
+{
+  "number": "201105213662",
+  "bot_chat_id": 123456789,      // chat id في التيليجرام حيث يرسل البوت الإشعارات
+  "user": "sub_user_name",       // اسم/معرف المستخدم الفرعي (ديناميكي)
+  "leader": "leader_name"        // اسم/معرف الليدر المسؤول
+}
+
+استجابة:
+
+
+{ "message": "201105213662 🔵 In Progress" }
+
+2.2 POST /request_verification_code
+
+وصف: يطلب البوت/الخدمة كود تحقق رقمي للرقم المعالج.
+
+جسم الطلب:
+
+
+{ "number": "201105213662" }
+
+استجابة:
+
+
+{ "number": "201105213662", "verification_code": "123456" }
+
+2.3 POST /update_status
+
+وصف: تحديث حالة نهائية للرقم (نجاح/فشل/محظور).
+
+جسم الطلب:
+
+
+{ "number": "201105213662", "status": "success" }   // أو "badnum"
+
+استجابة:
+
+
+{ "message": "201105213662 success updated" }
+
+2.4 GET /list_numbers
+
+وصف: (اختياري للتجربة/المراقبة) يعيد محتوى قاعدة الأرقام (للمطوّر).
+
+استجابة مثال:
+
+
+{
+  "201105213662": {
+    "status": "in_progress",
+    "verification_code": "123456",
+    "bot_chat_id": 123456789,
+    "user": "sub_user_name",
+    "leader": "leader_name",
+    "count": 2
+  }
+}
+
+
+---
+
+3 — نموذج البيانات (Data Model) المقترح
+
+> يفضّل استخدام قاعدة بيانات (SQLite أو PostgreSQL). هنا نموذج مفهومي (JSON/DB schema).
+
+
+
+Users (leaders & sub-users)
+
+leaders:
+  - id
+  - name
+  - password_hash
+  - telegram_id (اختياري)
+  - balance
+  - total_sales
+
+sub_users:
+  - id
+  - name
+  - password_hash
+  - cash_number
+  - leader_id
+  - balance
+
+Sold Accounts / Transactions
+
+transactions:
+  - id
+  - account_number    # الرقم المسلّم
+  - price_usd
+  - price_local
+  - sub_user_id
+  - leader_id
+  - timestamp
+  - status            # success / in_progress / badnum
+  - verification_code
+
+Settings
+
+settings:
+  - price_per_10_accounts (dynamic)
+  - delivery_status (on/off)
+  - leader_percentage (or per-leader override)
+
+Active processing (in-memory / cached)
+
+active_numbers = {
+  "201105213662": {
+    "status": "in_progress",
+    "count": 2,
+    "verification_code": null,
+    "bot_chat_id": 12345,
+    "user": "sub",
+    "leader": "ldr",
+    "last_attempt_ts": "...",
+    "attempt_index": 0
+  }, ...
+}
+
+
+---
+
+4 — سيناريو تسليم رقم (Delivery flow) — خطوة بخطوة
+
+4.1 خطوات المستخدم الفرعي لتسليم حساب
+
+1. المستخدم الفرعي يضغط زر: تسليم الحساب.
+
+
+2. البوت يطلب رقم الحساب من المستخدم.
+
+
+3. المستخدم يرسل الرقم (مثال: 201105213662).
+
+
+4. البوت يستدعي POST /register_number مع number,bot_chat_id,user,leader.
+
+الرد: 201105213662 🔵 In Progress
+
+
+
+5. البوت يضيف رقم إلى active_numbers بحالة in_progress و count=1.
+
+
+6. إذا تلقّت البوت نفس رسالة In Progress للرقم مرة ثانية (مثلاً API أرسلتها أو تم استدعاؤها ثانية) → نزيد count إلى 2 => نطلب كود التحقق (ندعو /request_verification_code).
+
+
+7. عند استلام الكود من الـAPI (رد /request_verification_code) البوت يرسل للمستخدم زر: إرسال كود التحقق أو رسالة تحتوي الكود (حسب طريقة الأمان المتفق عليها).
+
+
+8. المستخدم يرسل الكود. البوت يرسل (number + code) إلى الـAPI أو يقوم بإجراءات تأكيد (حسب تكاملكم).
+
+
+9. عندما يرد الـAPI بـSuccess:
+
+البوت يحدث transactions ويضيف الرصيد للمستخدم الفرعي والليدر (حسب السعر والنسبة).
+
+البوت يرسل رسالة للمستخدم الفرعي: 201105213662 🟢 Success — تم إضافة رصيدك. السعر الحالي: X
+
+يُسجّل السجل في DB / Google Drive.
+
+
+
+10. إن رد الـAPI بـBadNum:
+
+البوت يخبر المستخدم: ⚠️ الرقم محظور، حاول مرة أخرى لاحقًا أو صحح الرقم.
+
+الرقم يُزال من active_numbers.
+
+
+
+
+
+---
+
+5 — شروط تكرار الرسائل وطلب الكود (المنطق التفصيلي)
+
+كل مرة الـAPI ترجع رسالة نصية تحتوي {number} 🔵 In Progress، البوت:
+
+إذا الرقم غير موجود في active_numbers → اضفّه مع count = 1.
+
+إذا موجود → count += 1.
+
+إذا count == 2 → اطلب /request_verification_code من الـAPI (تحصّل على verification_code).
+
+بعد حصول البوت على verification_code:
+
+أرسل للمستخدم زرًا أو رسالة: أرسل كود التحقق الآن (أو أرسل الكود مباشرة إذا هذا الإجراء آمن).
+
+
+
+المحاولات (Retry delays): إذا المستخدم لم يرسل الكود، يطبق البوت فواصل:
+
+محاولة 1 (بعد أول إرسال): لا يعيد تلقائي.
+
+محاولة 2: انتظار 1 دقيقة ثم إعادة طلب الكود إن لم يصل.
+
+محاولة 3: انتظار 5 دقائق.
+
+محاولة 4+: انتظار 10 دقائق لكل محاولة بعد الثالثة أو حظر مؤقت ما لم تُغيَّر القاعدة.
+
+
+المنطق: attempt_index = عدد مرّات طلبنا الكود أو عدد تكرار In Progress. استخدم attempt_delays = [60, 300, 600] بالثواني.
+
+
+
+---
+
+6 — التزامن بين رسائل كثيرة (Concurrency & Matching)
+
+المشكلة
+
+قد تأتي رسائل In Progress لكثير من الأرقام في وقت متزامن. يجب التأكد أن البوت يطابق الكود أو الرد مع الرسالة المناسبة (أي رقم).
+
+الحل (خوارزمية)
+
+استخدم active_numbers dictionary keyed by number (string).
+
+عند ورود أي رسالة من مصدر الـAPI أو عند حدث داخل التليجرام:
+
+1. استخراج الأرقام الموجودة في النص (regex: \d{9,} أو حسب نمط الأرقام).
+
+
+2. لكل رقم مكتشف:
+
+تحقق إن موجود في active_numbers.
+
+إجراء المنطق الموضّح في القسم 5.
+
+
+
+
+اجعل الوصول إلى active_numbers مخصّصًا عبر قفل أو آلية تزامن (asyncio.Lock أو threading.Lock`) لمنع race conditions.
+
+إذا تحتاج تسلسل أعلى: استخدم صفّ رسائل (queue) لكل رقم أو نظام Job queue مثل Redis + RQ أو Celery.
+
+
+
+---
+
+7 — كيف يحدّث البوت الرصيد (Payments & Balance logic)
+
+1. سعر افتراضي: الادمن يضبط price_per_10_accounts عبر أمر (مثلاً 8 جنيه لكل 10). تخزّن في settings.
+
+
+2. عند Success لرقم فردي:
+
+احسب unit_price = settings.price_per_10_accounts / 10.
+
+حدّد من سيحصل على النسبة: leader_share = unit_price * leader_percentage; sub_user_share = unit_price - leader_share.
+
+تحديث balances في DB: sub_user.balance += sub_user_share, leader.balance += leader_share.
+
+انشاء سجل transaction مع التفاصيل.
+
+
+
+3. إرسال إشعار للمستخدم والليدر مع تفاصيل السعر والرصيد الجديد.
+
+
+
+
+---
+
+8 — أوامر الادمن والليدر (واجهة تيليجرام/Keyboard)
+
+أزرار الادمن (inline keyboard / commands)
+
+/add_leader — إضافة ليدر (ادخال: name, password أو إدخال telegram_id لتفعيل فورًا).
+
+/set_price — تحديد السعر لكل 10 حسابات (يطلب قيمة).
+
+/toggle_delivery — تشغيل/إيقاف التسليم (يعكس settings.delivery_status).
+
+/withdraw_request — عرض طلبات سحب، أو إنشاء طلب سحب لليدر (يحسب الإجمالي ويعرض رقم الليدر).
+
+/confirm_payment — التأكيد بعد إستلام الادمن صورة التحويل (يطلب تحميل الصورة ثم يرسّلها لليدر مع رسالة "تم التحويل بنجاح").
+
+/stats — إظهار إحصائيات (اليوم/الأسبوع/الشهر) — عدد الحسابات، إجمالي الأرباح، عدد الليدرز والمستخدمين.
+
+/block_user <user_id> — حظر مستخدم فرعي أو ليدر.
+
+UI مثال (لوحة الادمن):
+
+
+[إضافة ليدر] [تعديل السعر لكل 10]
+[تشغيل/إيقاف التسليم] [سحب الأموال]
+[إحصائيات] [تقرير يومي/أسبوعي]
+
+أزرار الليدر
+
+[إنشاء حسابات فرعية] — إدخال اسم/باسورد/رقم الكاش.
+
+[عرض رصيدي] — رصيد الليدر.
+
+[طلب سحب] — يجمع مبيعاته ويقدّم طلب سحب، يظهر تفاصيل الحسابات والمبالغ.
+
+[قائمة الحسابات الفرعية] — يعرض كل المستخدمين الفرعيين تحت الليدر.
+
+
+أزرار المستخدم الفرعي
+
+[تسجيل حساب فرعي] — الاسم + الباسورد + رقم الكاش + كود الليدر.
+
+[تسليم الحساب] — يبدأ عملية التسليم كما في القسم 4.
+
+[عرض رصيدي] — يعرض رصيده الحالي.
+
+
+
+---
+
+9 — صيغ الرسائل المتوقعة (Formats)
+
+In Progress (من API):
+
+
+201105213662 🔵 In Progress
+
+Success (من API أو بعد تأكيد):
+
+
+201105213662 🟢 Success
+
+BadNum (من API):
+
+
+201101920663 ⚫️ BadNum
+
+تنبيه رصيد للمستخدم بعد نجاح:
+
+
+201105213662 🟢 Success
+تم إضافة الرصيد لك. السعر الحالي: 0.8 جنيه
+
+عند تكرار In Progress مرتين (مثال):
+
+
+201105213662 🔵 In Progress201105213662 🔵 In Progress
+
+→ هذا يعني: اطلب كود التحقق الآن.
+
+
+---
+
+10 — كيفية المزامنة بين الـAPI والبوت (خيارات)
+
+خيار A — الـAPI يرسل إشعارات إلى تيليجرام مباشرة
+
+الـAPI يملك توكين بوت تيليجرام (Bot Token) ويستخدمه لإرسال رسالة إلى bot_chat_id أو قناة خاصة، والبوت (Telethon) يلتقط الرسائل الواردة في نفس الدردشة.
+
+مميز: دفع (push) فوري، لا حاجة للـpolling.
+
+عيب: الـAPI يحتاج قدرة إرسال رسائل على تيليجرام (إعداد bot token).
+
+
+خيار B — البوت يستعلم (polling) الـAPI باستمرار
+
+البوت ينفّذ GET /list_numbers بشكل دوري (مثلاً كل 3–5 ثواني) ويتحقق من حالات جديدة.
+
+مميز: تصميم أبسط عندما الـAPI لا يدعم إرسال رسائل.
+
+عيب: استهلاك موارد أكبر وتأخير بسيط.
+
+
+خيار C — webhook / socket
+
+الـAPI يدعم WebSocket أو webhook؛ البوت أو خادم ويب (يعتمد على aiohttp/Flask) يستقبل POST تلقائي.
+
+مميز: تزامن فوري، فعّال.
+
+عيب: تحتاج إعداد سيرفر HTTP عام أو ngrok لو محلي.
+
+
+التوصية: محلياً ابدأ بخيار A أو B (لو أنت على Termux/Local، الخيار B سهل)؛ لو تريد إنتاجياً استعمل option A أو Webhook مع استضافة عامة.
+
+
+---
+
+11 — كيفية الاستعلام (أمثلة عملية)
+
+عبر curl — تسجيل رقم:
+
+curl -X POST http://127.0.0.1:5000/register_number \
+  -H "Content-Type: application/json" \
+  -d '{"number":"201105213662","bot_chat_id":123456,"user":"sub1","leader":"ldr1"}'
+
+طلب كود تحقق:
+
+curl -X POST http://127.0.0.1:5000/request_verification_code \
+  -H "Content-Type: application/json" \
+  -d '{"number":"201105213662"}'
+
+تحديث الحالة:
+
+curl -X POST http://127.0.0.1:5000/update_status \
+  -H "Content-Type: application/json" \
+  -d '{"number":"201105213662","status":"success"}'
+
+
+---
+
+12 — أمثلة شيفرة مختصرة توضيحية للبوت (Telethon + aiohttp snippets)
+
+إضافة رقم وطلب تسجيل (async):
+
+async def register_number_api(number, chat_id, user, leader):
+    async with aiohttp.ClientSession() as s:
+        resp = await s.post(f"{API_BASE}/register_number",
+                            json={"number": number, "bot_chat_id": chat_id, "user": user, "leader": leader})
+        return await resp.json()
+
+طلب كود:
+
+async def get_verification_code(number):
+    async with aiohttp.ClientSession() as s:
+        resp = await s.post(f"{API_BASE}/request_verification_code", json={"number": number})
+        return await resp.json()
+
+مراقبة رسائل Telethon (مخطط):
+
+@client.on(events.NewMessage)
+async def on_new_message(event):
+    text = event.raw_text
+    # ابحث على أرقام في النص وطبق منطق الـactive_numbers
+    # لو الرقم موجود وظهرت In Progress مرتين => اطلب الكود من API
+    # لو ظهرت Success => حدث الرصيد
+    # لو BadNum => اخطار المستخدم
+
+
+---
+
+13 — سلوكيات أخطاء وحالات حافة (Edge cases)
+
+عدد كبير من الأرقام: استخدم DB وليس فقط الذاكرة. احفظ active_numbers في Redis/DB مع TTL.
+
+رسائل مكرّرة أكثر من اللازم: احتفظ بحد أقصى للـcount (مثلاً 5) ثم سمّح بحظر مؤقت أو تحقق يدوي.
+
+فشل الاتصال بالـAPI: إعادة محاولة مع backoff (exponential or fixed) وسجل الأخطاء.
+
+محاولات تزوير الرسائل: تحقق من المصدر (إذا كنت تتلقى الرسائل من قناة محددة أو من webhook موثوق).
+
+مشاكل التزامن: استخدم asyncio.Lock أو transactions في DB.
+
+
+
+---
+
+14 — التخزين ونسخ احتياطي (Backup)
+
+احفظ المعاملات في DB (Postgres/SQLite).
+
+نسخ احتياطي دوري إلى Google Drive / Google Sheets (gspread) أو ملفات JSON في Drive.
+
+Cron job لنسخ DB كل يوم ورفعها.
+
+
+
+---
+
+15 — أمثلة لتدفق متكامل (مثال عملي)
+
+1. sub_user يضغط "تسليم الحساب" ويرسل 201105213662.
+
+
+2. البوت POST /register_number → API يضع in_progress ويرُد In Progress.
+
+
+3. بعد رسالة ثانية من الـAPI (In Progress مكررة): البوت POST /request_verification_code → يحصل على 123456.
+
+
+4. البوت يطلب من المستخدم إرسال الكود أو يرسله له.
+
+
+5. المستخدم يرسل الكود → البوت يعيد إرسال (إن لزم) إلى API أو يراقب رد الـAPI.
+
+
+6. الـAPI يرد Success → البوت يحدث الرصيد في DB ويبلغ المستخدم والليدر.
+
+
+
+
+---
+
+16 — ما اللى تحتاجه الآن لتسليم هذه الوثيقة للمبرمج؟
+
+1. ملف الـAPI المحلي (تختاره أنت أو أقدمه لك جاهز — موجود في المحادثة سابقًا).
+
+
+2. ملف بوت skeleton (Telethon) مع environment variables:
+
+API_BASE=http://127.0.0.1:5000
+
+TELETHON_API_ID, TELETHON_API_HASH
+
+ADMINS (list of admin telegram ids)
+
+
+
+3. قرار بخصوص تخزين البيانات: JSON فقط أم SQLite/Postgres + نسخ احتياطي؟
+
+
+4. قرار حول طريقة دفع الرصيد (ماهي العملة؟ سعر لكل حساب أم لكل 10؟ نسبة الليدر؟) — كل هذا ديناميكي ويمكن URIs لتعديلها.
+
+
+
+
+---
+
+17 — خريطة واجهات للمبرمج (ملخّص سريع للتسليم)
+
+API: register_number, request_verification_code, update_status, list_numbers.
+
+Bot: handlers
+
+/start + تسجيل المستخدم
+
+زر تسجيل حساب فرعي
+
+زر تسليم الحساب → يطابق السيناريو في الأعلى
+
+Admin panel: add leader, set price, toggle delivery, withdraw, confirm payment, stats
+
+Leader panel: create sub, show balance, request withdraw, list subs
+
+
+DB: users (leaders/subs), transactions, settings
+
+Sync: active_numbers dict + Lock + polling or webhook/push
+
+
+
+---
+
+لو تحب، أعمل لك الآن ملف PDF أو وثيقة منسقة بهذه المواصفات لتديها للمبرمج، أو أجهز له ملف README.md مع كل الأوامر، نماذج الطلبات وملف requirements.txt لتشغيل البيئة على Termux/Server.
+
+عايزني أجهز لك الـREADME وملفات المساعدة دي؟
+
